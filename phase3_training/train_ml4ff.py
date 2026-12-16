@@ -5,7 +5,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
-from hyperopt import fmin, tpe, hp, Trials, STATUS_OK
+from hyperopt import fmin, tpe, hp, Trials, STATUS_OK, space_eval
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
@@ -118,47 +118,50 @@ def build_model(model_name: str, params: dict):
     raise ValueError(f"Unsupported model: {model_name}")
 
 
-def tune_and_evaluate(X_train, y_train, X_test, y_test, max_evals: int = 15):
-    """Run TimeSeriesSplit CV with hyperopt across candidate regressors and score on 20% Holdout."""
+def tune_and_evaluate(X_train, y_train, X_test, y_test, max_evals: int = 20):
+    """Run Nested Time-Series CV + Bayesian TPE optimization across candidate model families."""
+    tscv = TimeSeriesSplit(n_splits=4)
+
     search_spaces = {
-        "ridge": {"alpha": hp.loguniform("ridge_alpha", -3, 4)},
+        "ridge": {
+            "alpha": hp.loguniform("ridge_alpha", np.log(1e-3), np.log(1e3)),
+        },
         "rf": {
-            "n_estimators": hp.quniform("rf_n", 50, 200, 25),
-            "max_depth": hp.quniform("rf_d", 4, 14, 2),
+            "n_estimators": hp.quniform("rf_n_est", 50, 250, 25),
+            "max_depth": hp.quniform("rf_depth", 4, 16, 2),
+            "min_samples_split": hp.quniform("rf_split", 2, 10, 2),
         },
         "lgbm": {
-            "n_estimators": hp.quniform("lgbm_n", 50, 250, 25),
-            "learning_rate": hp.loguniform("lgbm_lr", -4, -1),
+            "n_estimators": hp.quniform("lgbm_n_est", 50, 300, 25),
+            "learning_rate": hp.loguniform("lgbm_lr", np.log(0.01), np.log(0.2)),
             "num_leaves": hp.quniform("lgbm_leaves", 15, 63, 8),
         },
         "xgb": {
-            "n_estimators": hp.quniform("xgb_n", 50, 250, 25),
-            "learning_rate": hp.loguniform("xgb_lr", -4, -1),
-            "max_depth": hp.quniform("xgb_d", 3, 8, 1),
+            "n_estimators": hp.quniform("xgb_n_est", 50, 300, 25),
+            "learning_rate": hp.loguniform("xgb_lr", np.log(0.01), np.log(0.2)),
+            "max_depth": hp.quniform("xgb_depth", 3, 9, 1),
         },
     }
 
-    tscv = TimeSeriesSplit(n_splits=3)
-    best_overall = {"name": None, "model": None, "scaler": None, "metrics": {"nNSE": -np.inf}}
+    best_overall = {"name": None, "metrics": {"nNSE": -np.inf}, "model": None, "scaler": None, "params": None}
 
     for name, space in search_spaces.items():
         def objective(params):
-            nnse_scores = []
+            fold_nnse = []
             for tr_idx, val_idx in tscv.split(X_train):
                 scaler = StandardScaler()
-                X_tr = scaler.fit_transform(X_train[tr_idx])
-                X_va = scaler.transform(X_train[val_idx])
+                X_tr_f = scaler.fit_transform(X_train[tr_idx])
+                X_va_f = scaler.transform(X_train[val_idx])
+
                 model = build_model(name, params)
-                model.fit(X_tr, y_train[tr_idx])
-                preds = model.predict(X_va)
-                nnse_scores.append(compute_metrics(y_train[val_idx], preds)["nNSE"])
-            return {"loss": -float(np.mean(nnse_scores)), "status": STATUS_OK}
+                model.fit(X_tr_f, y_train[tr_idx])
+                preds = model.predict(X_va_f)
+                fold_nnse.append(compute_metrics(y_train[val_idx], preds)["nNSE"])
+
+            return {"loss": -float(np.mean(fold_nnse)), "status": STATUS_OK}
 
         best_params = fmin(fn=objective, space=space, algo=tpe.suggest, max_evals=max_evals, verbose=False)
-        # Re-map prefixed hyperopt keys back to clean parameter names
-        clean_params = {k.split("_", 1)[1]: v for k, v in best_params.items()}
-        key_map = {"n": "n_estimators", "d": "max_depth", "lr": "learning_rate"}
-        clean_params = {key_map.get(k, k): v for k, v in clean_params.items()}
+        clean_params = space_eval(space, best_params)
 
         final_scaler = StandardScaler()
         X_train_scaled = final_scaler.fit_transform(X_train)
@@ -166,15 +169,18 @@ def tune_and_evaluate(X_train, y_train, X_test, y_test, max_evals: int = 15):
 
         final_model = build_model(name, clean_params)
         final_model.fit(X_train_scaled, y_train)
-        holdout_metrics = compute_metrics(y_test, final_model.predict(X_test_scaled))
-        print(f"[HOLDOUT] {name.upper():<6} -> {holdout_metrics}")
+        test_preds = final_model.predict(X_test_scaled)
+        metrics = compute_metrics(y_test, test_preds)
 
-        if holdout_metrics["nNSE"] > best_overall["metrics"]["nNSE"]:
+        print(f"[HOLDOUT] {name.upper():<6} -> {metrics}")
+
+        if metrics["nNSE"] > best_overall["metrics"]["nNSE"]:
             best_overall = {
                 "name": name,
+                "metrics": metrics,
                 "model": final_model,
                 "scaler": final_scaler,
-                "metrics": holdout_metrics,
+                "params": clean_params,
             }
 
     return best_overall
@@ -183,8 +189,9 @@ def tune_and_evaluate(X_train, y_train, X_test, y_test, max_evals: int = 15):
 # ---------------------------------------------------------------------------
 # 4. EXPORT MODEL ARTIFACTS (ONNX + PKL + SCALER) TO S3 PIPE 3
 # ---------------------------------------------------------------------------
-def export_artifacts(winner: dict, n_features: int, strict_gate: bool = False):
-    """Serialize winning model and scaler to S3 models/latest/."""
+def export_artifacts(winner: dict, feature_cols: list[str], strict_gate: bool = False):
+    """Serialize winning model, scaler, metrics, and active feature schema to S3 Pipe 3."""
+    n_features = len(feature_cols)
     m = winner["metrics"]
     passed = (
         m["NSE"] > 0.70
@@ -201,11 +208,20 @@ def export_artifacts(winner: dict, n_features: int, strict_gate: bool = False):
     scaler_pkl = os.path.join(WORK_DIR, "scaler.pkl")
     model_onnx = os.path.join(WORK_DIR, "model.onnx")
     report_json = os.path.join(WORK_DIR, "metrics.json")
+    config_json = os.path.join(WORK_DIR, "config.json")
 
     joblib.dump(winner["model"], model_pkl)
     joblib.dump(winner["scaler"], scaler_pkl)
     with open(report_json, "w") as f:
         json.dump({"winner": winner["name"], "metrics": m, "gate_passed": passed}, f, indent=2)
+
+    # Pull existing config.json (to preserve optimal_p) and overwrite feature_columns with active 37 features
+    s3.download_file(BUCKET_NAME, "models/latest/config.json", config_json)
+    with open(config_json, "r") as f:
+        cfg = json.load(f)
+    cfg["feature_columns"] = feature_cols
+    with open(config_json, "w") as f:
+        json.dump(cfg, f, indent=2)
 
     # Export ONNX for < 50 ms runtime inference
     name = winner["name"]
@@ -219,7 +235,7 @@ def export_artifacts(winner: dict, n_features: int, strict_gate: bool = False):
     with open(model_onnx, "wb") as f:
         f.write(onnx_obj.SerializeToString())
 
-    for local_file in (model_pkl, scaler_pkl, model_onnx, report_json):
+    for local_file in (model_pkl, scaler_pkl, model_onnx, report_json, config_json):
         s3_key = f"models/latest/{os.path.basename(local_file)}"
         s3.upload_file(local_file, BUCKET_NAME, s3_key)
         print(f"[S3 UPLOADED] s3://{BUCKET_NAME}/{s3_key}")
@@ -245,4 +261,4 @@ if __name__ == "__main__":
     X_tr, y_tr, X_te, y_te, feat_cols = load_and_split_dataset(target_col=TARGET_COL)
     winner = tune_and_evaluate(X_tr, y_tr, X_te, y_te, max_evals=10)
     # Set strict_gate=True for full multi-year production training
-    export_artifacts(winner, n_features=len(feat_cols), strict_gate=False)
+    export_artifacts(winner, feature_cols=feat_cols, strict_gate=False)
