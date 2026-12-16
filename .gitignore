@@ -1,0 +1,6 @@
+﻿venv/
+.env
+data_cache/
+__pycache__/
+*.nc
+*.tif
