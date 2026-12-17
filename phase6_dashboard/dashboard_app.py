@@ -6,10 +6,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import pydeck as pdk
 import streamlit as st
-from phase4_storage.db_schema import fetch_recent_forecasts
-from phase5_inference.inference_runner import run_inference_cycle
 
-# Ensure project root is importable for phase4_storage and phase5_inference
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
