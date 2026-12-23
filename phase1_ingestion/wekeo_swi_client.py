@@ -111,9 +111,9 @@ if __name__ == "__main__":
     DATE_CHUNKS = [
         # ("2019-09-03", "2020-09-30"),  # Batch 1 (~394 days, includes 120-day lookback)
         # ("2020-10-01", "2021-10-31"),  # Batch 2 (~396 days)
-        ("2021-11-01", "2022-11-30"),  # Batch 3 (~395 days)
+        # ("2021-11-01", "2022-11-30"),  # Batch 3 (~395 days)
         # ("2022-12-01", "2023-12-31"),  # Batch 4 (~396 days)
-        # ("2024-01-01", "2024-12-31"),  # Batch 5 (~366 days)
+        ("2024-01-01", "2024-12-31"),  # Batch 5 (~366 days)
     ]
 
     for chunk_start, chunk_end in DATE_CHUNKS:

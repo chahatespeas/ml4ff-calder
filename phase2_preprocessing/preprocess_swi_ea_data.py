@@ -1,8 +1,11 @@
 import os
+import re
 import json
+import time
 import argparse
 import sqlite3
 import boto3
+from botocore.exceptions import EndpointConnectionError
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -109,8 +112,14 @@ def load_swi_window_from_db(db_path: str = DB_PATH) -> pd.Series:
 # ---------------------------------------------------------------------------
 # 3. OFFLINE BATCH MODE (Pipe 1 S3 Raw -> Pipe 2 S3 calder_dataset.csv)
 # ---------------------------------------------------------------------------
-def download_s3_prefix(prefix: str, local_subdir: str, max_files: int | None = None) -> list[str]:
-    """Download raw S3 objects under a prefix into a local working directory."""
+def download_s3_prefix(
+    prefix: str,
+    local_subdir: str,
+    max_files: int | None = None,
+    max_retries: int = 8,
+    wait_seconds: int = 15,
+) -> list[str]:
+    """Download raw S3 objects under a prefix into a local working directory with retry."""
     target_dir = os.path.join(WORK_DIR, local_subdir)
     os.makedirs(target_dir, exist_ok=True)
     paginator = s3.get_paginator("list_objects_v2")
@@ -122,12 +131,125 @@ def download_s3_prefix(prefix: str, local_subdir: str, max_files: int | None = N
             if key.endswith("/"):
                 continue
             dest = os.path.join(target_dir, os.path.basename(key))
-            if not os.path.exists(dest):
-                s3.download_file(BUCKET_NAME, key, dest)
+            expected_size = obj.get("Size", 0)
+
+            if not (os.path.exists(dest) and os.path.getsize(dest) == expected_size):
+                for attempt in range(1, max_retries + 1):
+                    try:
+                        s3.download_file(BUCKET_NAME, key, dest)
+                        break
+                    except (EndpointConnectionError, Exception) as e:
+                        if os.path.exists(dest):
+                            os.remove(dest)
+                        if attempt == max_retries:
+                            raise
+                        print(f"[RETRY {attempt}/{max_retries}] {os.path.basename(key)} ({e}) — waiting {wait_seconds}s...")
+                        time.sleep(wait_seconds)
+
             local_files.append(dest)
             if max_files and len(local_files) >= max_files:
                 return sorted(local_files)
     return sorted(local_files)
+
+
+def stream_extract_swi_from_s3(
+    prefix: str,
+    cutoff_str: str,
+    max_nc_files: int | None = None,
+    max_retries: int = 8,
+    wait_seconds: int = 15,
+) -> pd.Series:
+    """Download, extract catchment mean, checkpoint, and delete each SWI .nc file one at a time."""
+    swi_tmp_dir = os.path.join(WORK_DIR, "swi")
+    os.makedirs(swi_tmp_dir, exist_ok=True)
+    checkpoint_path = os.path.join(WORK_DIR, "swi_daily_checkpoint.csv")
+
+    # Load any previously extracted dates so interrupted runs resume cleanly
+    cached: dict[str, float] = {}
+    if os.path.exists(checkpoint_path):
+        cp_df = pd.read_csv(checkpoint_path)
+        for _, r in cp_df.iterrows():
+            cached[str(r["obs_date"])] = float(r["swi_mean"])
+        print(f"[SWI CHECKPOINT] Loaded {len(cached)} already-extracted days.")
+
+    # List S3 keys and filter by cutoff date BEFORE downloading
+    paginator = s3.get_paginator("list_objects_v2")
+    s3_keys: list[tuple[str, str]] = []
+    for page in paginator.paginate(Bucket=BUCKET_NAME, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if not key.endswith(".nc"):
+                continue
+            fname = os.path.basename(key)
+            m = re.search(r"(\d{8})", fname)
+            if not m:
+                continue
+            date_token = m.group(1)
+            if date_token >= cutoff_str:
+                s3_keys.append((date_token, key))
+
+    s3_keys.sort(key=lambda x: x[0])
+    if max_nc_files:
+        s3_keys = s3_keys[:max_nc_files]
+
+    total = len(s3_keys)
+    print(f"[OFFLINE] 2. Streaming {total} daily SWI rasters (from {cutoff_str}), one at a time...")
+
+    for idx, (date_token, key) in enumerate(s3_keys, start=1):
+        iso_date = f"{date_token[:4]}-{date_token[4:6]}-{date_token[6:8]}"
+        if iso_date in cached:
+            continue
+
+        fname = os.path.basename(key)
+        local_nc = os.path.join(swi_tmp_dir, fname)
+
+        try:
+            # Download single .nc file with retry
+            if not os.path.exists(local_nc):
+                for attempt in range(1, max_retries + 1):
+                    try:
+                        s3.download_file(BUCKET_NAME, key, local_nc)
+                        break
+                    except (EndpointConnectionError, Exception) as e:
+                        if os.path.exists(local_nc):
+                            os.remove(local_nc)
+                        if attempt == max_retries:
+                            raise
+                        print(f"[RETRY {attempt}/{max_retries}] {fname} ({e}) — waiting {wait_seconds}s...")
+                        time.sleep(wait_seconds)
+
+
+            try:
+                obs_date, mean_val = extract_catchment_swi_from_nc(local_nc)
+            except (OSError, ValueError, KeyError) as e:
+                print(f"  [SKIP CORRUPT] [{idx}/{total}] {fname} ({e}) — will interpolate {iso_date}.")
+                continue
+
+            obs_str = obs_date.strftime("%Y-%m-%d")
+            cached[obs_str] = mean_val
+
+            # Append immediately to checkpoint CSV
+            header = not os.path.exists(checkpoint_path)
+            pd.DataFrame([{"obs_date": obs_str, "swi_mean": mean_val}]).to_csv(
+                checkpoint_path, mode="a", header=header, index=False
+            )
+
+            if idx % 25 == 0 or idx == total or idx == 1:
+                print(f"  [{idx}/{total}] Extracted & deleted {fname} -> SWI={mean_val:.2f}%")
+            
+        finally:
+            # Always delete the raw ~80 MB NetCDF file immediately after processing
+            if os.path.exists(local_nc):
+                os.remove(local_nc)
+
+    if not cached:
+        raise RuntimeError("No SWI values were extracted from S3 raw/swi/.")
+
+    series = pd.Series(
+        list(cached.values()),
+        index=pd.to_datetime(list(cached.keys())),
+    )
+    return series
 
 
 def select_optimal_lag_bic(swi_daily: pd.Series, min_lag: int = 100, max_lag: int = 120) -> int:
@@ -146,7 +268,7 @@ def load_and_align_ea_gauges(csv_files: list[str]) -> pd.DataFrame:
     """Load 15-minute EA rainfall and stage CSVs onto a unified 15-min UTC timestamp index."""
     frames = []
     for path in csv_files:
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, low_memory=False)
         if df.empty or "dateTime" not in df.columns or "value" not in df.columns:
             continue
         col_name = os.path.basename(path).split("_20")[0]
@@ -161,7 +283,7 @@ def load_and_align_ea_gauges(csv_files: list[str]) -> pd.DataFrame:
     if not frames:
         raise RuntimeError("No valid EA gauge CSV records found in raw/ea_gauges/.")
 
-    ea_df = pd.concat(frames, axis=1).sort_index()
+    ea_df = pd.concat(frames, axis=1, sort=True).sort_index()
     # Resample to exact 15-min intervals and interpolate short telemetry dropouts (up to 1 hr)
     ea_df = ea_df.resample("15min").mean().interpolate(method="linear", limit=4)
     return ea_df
@@ -169,28 +291,19 @@ def load_and_align_ea_gauges(csv_files: list[str]) -> pd.DataFrame:
 
 def run_offline_pipeline(min_lag: int = 100, max_lag: int = 120, max_nc_files: int | None = None):
     """Execute batch preprocessing: build calder_dataset.csv, save config.json, and warm-start DB."""
-    print("[OFFLINE] 1. Pulling EA gauge CSVs and raw SWI NetCDFs from S3...")
+    print("[OFFLINE] 1. Pulling EA gauge CSVs from S3...")
     csv_files = download_s3_prefix("raw/ea_gauges/", "ea")
     ea_15min = load_and_align_ea_gauges(csv_files).reset_index()
     ea_15min["date"] = ea_15min["timestamp"].dt.tz_localize(None).dt.normalize()
     ea_min_date = ea_15min["date"].min()
     print(f"[OFFLINE] EA gauge window: {ea_min_date.date()} -> {ea_15min['date'].max().date()}")
 
-    # Pull all SWI files on or after (ea_min_date - max_lag days)
-    all_nc = download_s3_prefix("raw/swi/", "swi")
+    # Stream SWI NetCDFs one at a time on or after (ea_min_date - max_lag days)
     cutoff_str = (ea_min_date - pd.Timedelta(days=max_lag + 5)).strftime("%Y%m%d")
-    nc_files = [
-        p for p in all_nc
-        if any(tok[:8] >= cutoff_str for tok in os.path.basename(p).split("_") if tok[:8].isdigit())
-    ]
-    if max_nc_files:
-        nc_files = nc_files[:max_nc_files]
-
-    print(f"[OFFLINE] 2. Processing {len(nc_files)} daily SWI rasters (from {cutoff_str})...")
-    records = [extract_catchment_swi_from_nc(p) for p in nc_files]
-    raw_series = pd.Series(
-        [val for _, val in records],
-        index=pd.to_datetime([dt for dt, _ in records]),
+    raw_series = stream_extract_swi_from_s3(
+        prefix="raw/swi/",
+        cutoff_str=cutoff_str,
+        max_nc_files=max_nc_files,
     )
     swi_daily = interpolate_daily_swi(raw_series)
 

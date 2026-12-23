@@ -31,7 +31,7 @@ MODEL_CACHE_DIR = os.path.join(ROOT_DIR, "data_cache", "models_latest")
 os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
 
 EA_API_BASE = "https://environment.data.gov.uk/flood-monitoring"
-FLOOD_ALERT_THRESHOLD_M = 1.40
+FLOOD_ALERT_THRESHOLD_M = 1.20
 FLOOD_WARNING_THRESHOLD_M = 1.75
 ALERT_COOLDOWN_MINUTES = 60
 
